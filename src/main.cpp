@@ -59,12 +59,12 @@ public:
     }
 
     void preAppSpecialize(zygisk::AppSpecializeArgs *args) override {
-        if (!args || !args->nice_name || !*args->nice_name) {
+        if (!args || !args->nice_name) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        const char *process = env->GetStringUTFChars(*args->nice_name, nullptr);
+        const char *process = env->GetStringUTFChars(args->nice_name, nullptr);
         if (process && std::strcmp(process, TARGET_PACKAGE) == 0) {
             enable_mod = true;
         } else {
@@ -73,10 +73,9 @@ public:
         }
 
         if (process) {
-            env->ReleaseStringUTFChars(*args->nice_name, process);
+            env->ReleaseStringUTFChars(args->nice_name, process);
         }
     }
-
     void postAppSpecialize(const zygisk::AppSpecializeArgs *args) override {
         if (enable_mod) {
             std::thread(hack_thread).detach();
