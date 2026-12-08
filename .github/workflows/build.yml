@@ -11,13 +11,14 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Fetch official zygisk.hpp & Dobby
+      - name: Fetch official zygisk.hpp & And64InlineHook
         run: |
           git clone --depth 1 https://github.com/topjohnwu/zygisk-module-sample.git /tmp/zygisk-sample
           ZYGISK_H=$(find /tmp/zygisk-sample -name "zygisk.hpp" | head -n 1)
           cp "$ZYGISK_H" src/zygisk.hpp
           mkdir -p third_party
-          git clone --depth 1 https://github.com/jmpews/Dobby.git third_party/Dobby
+          git clone --depth 1 https://github.com/Rprop/And64InlineHook.git third_party/And64InlineHook
+          sed -i 's/\bregister //g' third_party/And64InlineHook/And64InlineHook.cpp
 
       - name: Configure & Build (arm64-v8a)
         run: |
@@ -27,10 +28,7 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_C_FLAGS="-Wno-error" \
-            -DCMAKE_CXX_FLAGS="-Wno-error"
+            -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
 
       - name: Prepare Magisk Module Folder
