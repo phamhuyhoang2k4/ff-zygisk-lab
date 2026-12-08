@@ -9,7 +9,7 @@
 #include <thread>
 
 #include "zygisk.hpp"
-#include "dobby.h"
+#include "And64InlineHook.hpp"
 
 #define LOG_TAG "FFMod"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
@@ -192,14 +192,14 @@ static void hack_thread() {
     fn_Transform_get_pos_Injected = reinterpret_cast<FnTransformGetPosInj>(base + RVA_TRANSFORM_GET_POS_INJ);
 
     void *target = reinterpret_cast<void *>(base + RVA_PLAYER_ONUPDATE);
-    int ret = DobbyHook(
+    A64HookFunction(
         target,
         reinterpret_cast<void *>(hook_Player_OnUpdate),
         reinterpret_cast<void **>(&orig_Player_OnUpdate)
     );
 
-    LOGI("[+] DobbyHook Player.OnUpdate @ %p -> ret=%d (orig=%p)",
-         target, ret, reinterpret_cast<void *>(orig_Player_OnUpdate));
+    LOGI("[+] A64HookFunction Player.OnUpdate @ %p -> orig=%p",
+         target, reinterpret_cast<void *>(orig_Player_OnUpdate));
 }
 
 class FFModModule : public zygisk::ModuleBase {
