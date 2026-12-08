@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -16,27 +17,37 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 
 static constexpr const char *TARGET_PACKAGE = "com.dts.freefireth";
+static constexpr const char *CONFIG_PATH    = "/sdcard/Android/data/com.dts.freefireth/files/ffmod.cfg";
 
-// === BO RVA ARM64 DA CHOT ===
-static constexpr uintptr_t RVA_PLAYER_ONUPDATE           = 0x6f4f9b0;
-static constexpr uintptr_t RVA_PLAYER_IS_LOCAL_PLAYER    = 0x6ef7208;
-static constexpr uintptr_t RVA_PLAYER_IS_LOCAL_TEAMMATE  = 0x6f4720c;
-static constexpr uintptr_t RVA_PLAYER_GET_CUR_HP         = 0x6f92d84;
-static constexpr uintptr_t RVA_PLAYER_GET_IS_DIEING      = 0x6f157c0;
-static constexpr uintptr_t RVA_PLAYER_GET_HEAD_BONE_TF   = 0x6f2f4b8;
-static constexpr uintptr_t RVA_PLAYER_GET_MAIN_CAM_TF    = 0x6f26c3c;
-static constexpr uintptr_t RVA_PLAYER_SET_AIM_ROTATION   = 0x6f2c794;
-static constexpr uintptr_t RVA_TRANSFORM_GET_POS_INJ     = 0x9fe5ac4;
-static constexpr uintptr_t RVA_TRANSFORM_GET_ROT_INJ     = 0x9fe60d8;
+// === BO RVA MAC DINH (CO THE GHI DE TRONG ffmod.cfg KHI GAME CAP NHAT OB MOI) ===
+struct Offsets {
+    uintptr_t player_on_update      = 0x6f4f9b0;
+    uintptr_t player_is_local       = 0x6ef7208;
+    uintptr_t player_is_teammate    = 0x6f4720c;
+    uintptr_t player_get_cur_hp     = 0x6f92d84;
+    uintptr_t player_get_is_dieing  = 0x6f157c0;
+    uintptr_t player_get_head_tf    = 0x6f2f4b8;
+    uintptr_t player_get_cam_tf     = 0x6f26c3c;
+    uintptr_t player_get_aim_rot    = 0x6f1c280;
+    uintptr_t player_set_aim_rot    = 0x6f2c794;
+    uintptr_t tf_get_pos_injected   = 0x9fe5ac4;
+    uintptr_t tf_get_rot_injected   = 0x9fe60d8;
+};
 
-// === THONG SO KEO TAM CHANG 4.3 ===
-static constexpr bool    ENABLE_AIM       = true;
-static constexpr float   MIN_AIM_DISTANCE = 0.8f;   // Tranh quay loan khi dung sat lung
-static constexpr float   MAX_AIM_DISTANCE = 80.0f;  // Pham vi toi da (met)
-static constexpr float   MAX_FOV_DEG      = 25.0f;  // Chi khoa dich trong goc 25 do truoc tam
-static constexpr int64_t LOCAL_TTL_MS     = 300;
-static constexpr int64_t TARGET_TTL_MS    = 120;
-static constexpr int64_t LOG_INTERVAL_MS  = 1000;
+static Offsets g_off{};
+
+// === THONG SO CHINH NONG (TU CAP NHAT MOI 2 GIAY TU ffmod.cfg) ===
+static std::atomic<bool>  g_cfg_enable{true};
+static std::atomic<float> g_cfg_fov_deg{25.0f};
+static std::atomic<float> g_cfg_min_fov_dot{0.9063f};
+static std::atomic<float> g_cfg_min_dist{0.8f};
+static std::atomic<float> g_cfg_max_dist{80.0f};
+static std::atomic<float> g_cfg_smooth{0.35f};        // 0.1 = keo rat muot, 1.0 = khoa cung tuc thi
+static std::atomic<float> g_cfg_head_y_offset{0.0f};  // Chinh cao/thap tam dau (met), vd +0.05 hoac -0.05
+
+static constexpr int64_t LOCAL_TTL_MS    = 300;
+static constexpr int64_t TARGET_TTL_MS   = 120;
+static constexpr int64_t LOG_INTERVAL_MS = 1500;
 
 struct Vector3 {
     float x;
@@ -57,6 +68,7 @@ using FnPlayerIsTeammate   = uint8_t (*)(void *, uint8_t, const void *);
 using FnPlayerGetCurHP     = int32_t (*)(void *, const void *);
 using FnPlayerGetIsDieing  = uint8_t (*)(void *, const void *);
 using FnPlayerGetTransform = void *(*)(void *, const void *);
+using FnPlayerGetAimRot    = Quaternion (*)(void *, const void *);
 using FnPlayerSetAimRot    = void (*)(void *, Quaternion, uint8_t, const void *);
 using FnTransformGetPosInj = void (*)(void *, Vector3 *, const void *);
 using FnTransformGetRotInj = void (*)(void *, Quaternion *, const void *);
@@ -68,29 +80,91 @@ static FnPlayerGetCurHP     fn_Player_get_CurHP           = nullptr;
 static FnPlayerGetIsDieing  fn_Player_get_IsDieing        = nullptr;
 static FnPlayerGetTransform fn_Player_get_HeadBoneTF      = nullptr;
 static FnPlayerGetTransform fn_Player_GetRuntimeMainCamTF = nullptr;
+static FnPlayerGetAimRot    fn_Player_GetAimRotation      = nullptr;
 static FnPlayerSetAimRot    fn_Player_SetAimRotation      = nullptr;
 static FnTransformGetPosInj fn_Transform_get_pos_Injected = nullptr;
 static FnTransformGetRotInj fn_Transform_get_rot_Injected = nullptr;
 
-// Bo dem an toan (khong luu va truy cap cheo con tro localPlayer)
-static float   g_min_fov_dot    = 0.9063f;
-static bool    g_cam_valid      = false;
-static int64_t g_cam_seen_ms    = 0;
-static Vector3 g_cam_pos        = {0.0f, 0.0f, 0.0f};
-static Vector3 g_cam_fwd        = {0.0f, 0.0f, 1.0f};
+// Trang thai an toan tren Main Thread
+static bool       g_cam_valid      = false;
+static int64_t    g_cam_seen_ms    = 0;
+static Vector3    g_cam_pos        = {0.0f, 0.0f, 0.0f};
+static Vector3    g_cam_fwd        = {0.0f, 0.0f, 1.0f};
+static Quaternion g_cam_rot        = {0.0f, 0.0f, 0.0f, 1.0f};
 
 static bool    g_has_target     = false;
-static void   *g_target_ptr     = nullptr; // Chi dung de so sanh dia chi, khong dereference
+static void   *g_target_ptr     = nullptr;
 static int64_t g_target_seen_ms = 0;
 static float   g_target_dot     = -1.0f;
-static float   g_target_dist    = MAX_AIM_DISTANCE;
+static float   g_target_dist    = 80.0f;
 static Vector3 g_target_dir     = {0.0f, 0.0f, 1.0f};
-
 static int64_t g_last_log_ms    = 0;
 
 static int64_t now_ms() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+static bool quat_valid(const Quaternion &q) {
+    if (!std::isfinite(q.x) || !std::isfinite(q.y) ||
+        !std::isfinite(q.z) || !std::isfinite(q.w)) {
+        return false;
+    }
+    const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    return n2 > 0.25f && n2 < 4.0f;
+}
+
+static Quaternion quat_normalize(Quaternion q) {
+    const float len = std::sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+    if (len > 1e-5f) {
+        q.x /= len;
+        q.y /= len;
+        q.z /= len;
+        q.w /= len;
+    } else {
+        q = {0.0f, 0.0f, 0.0f, 1.0f};
+    }
+    return q;
+}
+
+static Quaternion quat_slerp(Quaternion a, Quaternion b, float t) {
+    t = std::clamp(t, 0.01f, 1.0f);
+    if (t >= 0.99f) return quat_normalize(b);
+
+    a = quat_normalize(a);
+    b = quat_normalize(b);
+
+    float dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    if (dot < 0.0f) {
+        b.x = -b.x;
+        b.y = -b.y;
+        b.z = -b.z;
+        b.w = -b.w;
+        dot = -dot;
+    }
+
+    if (dot > 0.9995f) {
+        return quat_normalize({
+            a.x + t * (b.x - a.x),
+            a.y + t * (b.y - a.y),
+            a.z + t * (b.z - a.z),
+            a.w + t * (b.w - a.w)
+        });
+    }
+
+    const float theta_0 = std::acos(std::clamp(dot, -1.0f, 1.0f));
+    const float theta = theta_0 * t;
+    const float sin_theta = std::sin(theta);
+    const float sin_theta_0 = std::sin(theta_0);
+    const float s0 = std::cos(theta) - dot * sin_theta / sin_theta_0;
+    const float s1 = sin_theta / sin_theta_0;
+
+    return quat_normalize({
+        s0 * a.x + s1 * b.x,
+        s0 * a.y + s1 * b.y,
+        s0 * a.z + s1 * b.z,
+        s0 * a.w + s1 * b.w
+    });
 }
 
 static bool read_pos(void *tf, Vector3 &out) {
@@ -104,8 +178,7 @@ static bool read_rot(void *tf, Quaternion &out) {
     if (!tf || !fn_Transform_get_rot_Injected) return false;
     out = {0.0f, 0.0f, 0.0f, 1.0f};
     fn_Transform_get_rot_Injected(tf, &out, nullptr);
-    return std::isfinite(out.x) && std::isfinite(out.y) &&
-           std::isfinite(out.z) && std::isfinite(out.w);
+    return quat_valid(out);
 }
 
 static Vector3 quat_forward(const Quaternion &q) {
@@ -142,11 +215,100 @@ static Quaternion dir_to_unity_quaternion(float dx, float dy, float dz) {
     return {cy * sp, sy * cp, -sy * sp, cy * cp};
 }
 
+static std::string trim_str(std::string s) {
+    auto not_space = [](unsigned char ch) { return ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n'; };
+    auto b = std::find_if(s.begin(), s.end(), not_space);
+    auto e = std::find_if(s.rbegin(), s.rend(), not_space).base();
+    if (b >= e) return "";
+    return std::string(b, e);
+}
+
+static void write_default_config_if_missing() {
+    std::ifstream check(CONFIG_PATH);
+    if (check.good()) return;
+
+    std::ofstream out(CONFIG_PATH);
+    if (!out.is_open()) return;
+
+    out << "# Cau hinh nong (tu nap lai moi 2 giay, khong can khoi dong lai)\n"
+        << "enable=1\n"
+        << "fov=25.0\n"
+        << "min_dist=0.8\n"
+        << "max_dist=80.0\n"
+        << "smooth=0.35\n"
+        << "head_y_offset=0.0\n"
+        << "\n"
+        << "# Bo RVA arm64-v8a (chi doc 1 lan luc mo game; doi o day khi game ra OB moi)\n"
+        << "rva_on_update=0x6f4f9b0\n"
+        << "rva_is_local=0x6ef7208\n"
+        << "rva_is_teammate=0x6f4720c\n"
+        << "rva_get_hp=0x6f92d84\n"
+        << "rva_get_dieing=0x6f157c0\n"
+        << "rva_get_head_tf=0x6f2f4b8\n"
+        << "rva_get_cam_tf=0x6f26c3c\n"
+        << "rva_get_aim_rot=0x6f1c280\n"
+        << "rva_set_aim_rot=0x6f2c794\n"
+        << "rva_tf_get_pos=0x9fe5ac4\n"
+        << "rva_tf_get_rot=0x9fe60d8\n";
+}
+
+static void load_config(bool load_offsets) {
+    std::ifstream in(CONFIG_PATH);
+    if (!in.is_open()) return;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        auto hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+
+        const std::string key = trim_str(line.substr(0, eq));
+        const std::string val = trim_str(line.substr(eq + 1));
+        if (key.empty() || val.empty()) continue;
+
+        try {
+            if (key == "enable") {
+                g_cfg_enable.store(std::stoi(val) != 0, std::memory_order_relaxed);
+            } else if (key == "fov") {
+                float fov = std::clamp(std::stof(val), 1.0f, 180.0f);
+                g_cfg_fov_deg.store(fov, std::memory_order_relaxed);
+                g_cfg_min_fov_dot.store(std::cos(fov * 3.14159265f / 180.0f), std::memory_order_relaxed);
+            } else if (key == "min_dist") {
+                g_cfg_min_dist.store(std::clamp(std::stof(val), 0.1f, 50.0f), std::memory_order_relaxed);
+            } else if (key == "max_dist") {
+                g_cfg_max_dist.store(std::clamp(std::stof(val), 5.0f, 300.0f), std::memory_order_relaxed);
+            } else if (key == "smooth") {
+                g_cfg_smooth.store(std::clamp(std::stof(val), 0.05f, 1.0f), std::memory_order_relaxed);
+            } else if (key == "head_y_offset") {
+                g_cfg_head_y_offset.store(std::clamp(std::stof(val), -0.5f, 0.5f), std::memory_order_relaxed);
+            } else if (load_offsets) {
+                uintptr_t hex_v = static_cast<uintptr_t>(std::stoull(val, nullptr, 0));
+                if (hex_v == 0) continue;
+                if (key == "rva_on_update")        g_off.player_on_update = hex_v;
+                else if (key == "rva_is_local")    g_off.player_is_local = hex_v;
+                else if (key == "rva_is_teammate") g_off.player_is_teammate = hex_v;
+                else if (key == "rva_get_hp")      g_off.player_get_cur_hp = hex_v;
+                else if (key == "rva_get_dieing")  g_off.player_get_is_dieing = hex_v;
+                else if (key == "rva_get_head_tf") g_off.player_get_head_tf = hex_v;
+                else if (key == "rva_get_cam_tf")  g_off.player_get_cam_tf = hex_v;
+                else if (key == "rva_get_aim_rot") g_off.player_get_aim_rot = hex_v;
+                else if (key == "rva_set_aim_rot") g_off.player_set_aim_rot = hex_v;
+                else if (key == "rva_tf_get_pos")  g_off.tf_get_pos_injected = hex_v;
+                else if (key == "rva_tf_get_rot")  g_off.tf_get_rot_injected = hex_v;
+            }
+        } catch (...) {
+            // Bo qua dong sai dinh dang de tranh crash
+        }
+    }
+}
+
 static void clear_target() {
     g_has_target = false;
     g_target_ptr = nullptr;
     g_target_dot = -1.0f;
-    g_target_dist = MAX_AIM_DISTANCE;
+    g_target_dist = g_cfg_max_dist.load(std::memory_order_relaxed);
 }
 
 static void hook_Player_OnUpdate(void *instance, float game_time, float delta_time, const void *method) {
@@ -154,6 +316,12 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
         orig_Player_OnUpdate(instance, game_time, delta_time, method);
     }
     if (!instance) return;
+
+    if (!g_cfg_enable.load(std::memory_order_relaxed)) {
+        g_cam_valid = false;
+        clear_target();
+        return;
+    }
 
     const int64_t now = now_ms();
 
@@ -170,6 +338,7 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
         Quaternion cam_rot{};
         if (read_pos(cam_tf, cam_pos) && read_rot(cam_tf, cam_rot)) {
             g_cam_pos = cam_pos;
+            g_cam_rot = cam_rot;
             g_cam_fwd = quat_forward(cam_rot);
             g_cam_valid = true;
             g_cam_seen_ms = now;
@@ -182,15 +351,29 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
         if (g_has_target) {
             if (now - g_target_seen_ms > TARGET_TTL_MS) {
                 clear_target();
-            } else if (ENABLE_AIM && fn_Player_SetAimRotation) {
-                Quaternion aim_q = dir_to_unity_quaternion(
+            } else if (fn_Player_SetAimRotation) {
+                Quaternion target_q = dir_to_unity_quaternion(
                     g_target_dir.x, g_target_dir.y, g_target_dir.z
                 );
-                fn_Player_SetAimRotation(instance, aim_q, 0, nullptr);
+
+                const float smooth = g_cfg_smooth.load(std::memory_order_relaxed);
+                Quaternion final_q = target_q;
+
+                if (smooth < 0.99f) {
+                    Quaternion cur_q = g_cam_rot;
+                    if (fn_Player_GetAimRotation) {
+                        Quaternion aim_q = fn_Player_GetAimRotation(instance, nullptr);
+                        if (quat_valid(aim_q)) cur_q = aim_q;
+                    }
+                    final_q = quat_slerp(cur_q, target_q, smooth);
+                }
+
+                fn_Player_SetAimRotation(instance, final_q, 0, nullptr);
 
                 if (now - g_last_log_ms >= LOG_INTERVAL_MS) {
                     const float fov_deg = std::acos(std::clamp(g_target_dot, -1.0f, 1.0f)) * 57.2957795f;
-                    LOGI("[Lock] dist=%.1fm | fov=%.1f deg", g_target_dist, fov_deg);
+                    LOGI("[SmoothLock] dist=%.1fm | fov=%.1f | smooth=%.2f",
+                         g_target_dist, fov_deg, smooth);
                     g_last_log_ms = now;
                 }
             }
@@ -198,7 +381,6 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
         return;
     }
 
-    // Khong quet dich neu camera da qua han (chuyen canh / ket thuc tran)
     if (!g_cam_valid || (now - g_cam_seen_ms > LOCAL_TTL_MS)) {
         g_cam_valid = false;
         clear_target();
@@ -222,12 +404,16 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
         return;
     }
 
+    head_pos.y += g_cfg_head_y_offset.load(std::memory_order_relaxed);
+
     const float dx = head_pos.x - g_cam_pos.x;
     const float dy = head_pos.y - g_cam_pos.y;
     const float dz = head_pos.z - g_cam_pos.z;
     const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
 
-    if (dist < MIN_AIM_DISTANCE || dist > MAX_AIM_DISTANCE) {
+    const float min_d = g_cfg_min_dist.load(std::memory_order_relaxed);
+    const float max_d = g_cfg_max_dist.load(std::memory_order_relaxed);
+    if (dist < min_d || dist > max_d) {
         if (instance == g_target_ptr) clear_target();
         return;
     }
@@ -237,7 +423,7 @@ static void hook_Player_OnUpdate(void *instance, float game_time, float delta_ti
                       (dy * inv_dist) * g_cam_fwd.y +
                       (dz * inv_dist) * g_cam_fwd.z;
 
-    if (dot < g_min_fov_dot) {
+    if (dot < g_cfg_min_fov_dot.load(std::memory_order_relaxed)) {
         if (instance == g_target_ptr) clear_target();
         return;
     }
@@ -277,9 +463,7 @@ static uintptr_t find_il2cpp_base_ready() {
 }
 
 static void hack_thread() {
-    g_min_fov_dot = std::cos(MAX_FOV_DEG * 3.14159265f / 180.0f);
-    LOGI("[+] Chang 4.3 khoi dong trong %s (FOV=%.0f deg, max=%.0fm)",
-         TARGET_PACKAGE, MAX_FOV_DEG, MAX_AIM_DISTANCE);
+    LOGI("[+] Chang 4.4a khoi dong trong %s", TARGET_PACKAGE);
 
     uintptr_t base = 0;
     for (int i = 0; i < 120; ++i) {
@@ -297,17 +481,28 @@ static void hack_thread() {
          static_cast<unsigned long>(base));
     std::this_thread::sleep_for(std::chrono::seconds(5));
 
-    fn_Player_IsLocalPlayer       = reinterpret_cast<FnPlayerIsLocal>(base + RVA_PLAYER_IS_LOCAL_PLAYER);
-    fn_Player_IsLocalTeammate     = reinterpret_cast<FnPlayerIsTeammate>(base + RVA_PLAYER_IS_LOCAL_TEAMMATE);
-    fn_Player_get_CurHP           = reinterpret_cast<FnPlayerGetCurHP>(base + RVA_PLAYER_GET_CUR_HP);
-    fn_Player_get_IsDieing        = reinterpret_cast<FnPlayerGetIsDieing>(base + RVA_PLAYER_GET_IS_DIEING);
-    fn_Player_get_HeadBoneTF      = reinterpret_cast<FnPlayerGetTransform>(base + RVA_PLAYER_GET_HEAD_BONE_TF);
-    fn_Player_GetRuntimeMainCamTF = reinterpret_cast<FnPlayerGetTransform>(base + RVA_PLAYER_GET_MAIN_CAM_TF);
-    fn_Player_SetAimRotation      = reinterpret_cast<FnPlayerSetAimRot>(base + RVA_PLAYER_SET_AIM_ROTATION);
-    fn_Transform_get_pos_Injected = reinterpret_cast<FnTransformGetPosInj>(base + RVA_TRANSFORM_GET_POS_INJ);
-    fn_Transform_get_rot_Injected = reinterpret_cast<FnTransformGetRotInj>(base + RVA_TRANSFORM_GET_ROT_INJ);
+    write_default_config_if_missing();
+    load_config(true);
 
-    void *target = reinterpret_cast<void *>(base + RVA_PLAYER_ONUPDATE);
+    LOGI("[+] Cau hinh ban dau: enable=%d | fov=%.1f | max_dist=%.1f | smooth=%.2f | y_off=%.2f",
+         g_cfg_enable.load() ? 1 : 0,
+         g_cfg_fov_deg.load(),
+         g_cfg_max_dist.load(),
+         g_cfg_smooth.load(),
+         g_cfg_head_y_offset.load());
+
+    fn_Player_IsLocalPlayer       = reinterpret_cast<FnPlayerIsLocal>(base + g_off.player_is_local);
+    fn_Player_IsLocalTeammate     = reinterpret_cast<FnPlayerIsTeammate>(base + g_off.player_is_teammate);
+    fn_Player_get_CurHP           = reinterpret_cast<FnPlayerGetCurHP>(base + g_off.player_get_cur_hp);
+    fn_Player_get_IsDieing        = reinterpret_cast<FnPlayerGetIsDieing>(base + g_off.player_get_is_dieing);
+    fn_Player_get_HeadBoneTF      = reinterpret_cast<FnPlayerGetTransform>(base + g_off.player_get_head_tf);
+    fn_Player_GetRuntimeMainCamTF = reinterpret_cast<FnPlayerGetTransform>(base + g_off.player_get_cam_tf);
+    fn_Player_GetAimRotation      = reinterpret_cast<FnPlayerGetAimRot>(base + g_off.player_get_aim_rot);
+    fn_Player_SetAimRotation      = reinterpret_cast<FnPlayerSetAimRot>(base + g_off.player_set_aim_rot);
+    fn_Transform_get_pos_Injected = reinterpret_cast<FnTransformGetPosInj>(base + g_off.tf_get_pos_injected);
+    fn_Transform_get_rot_Injected = reinterpret_cast<FnTransformGetRotInj>(base + g_off.tf_get_rot_injected);
+
+    void *target = reinterpret_cast<void *>(base + g_off.player_on_update);
     A64HookFunction(
         target,
         reinterpret_cast<void *>(hook_Player_OnUpdate),
@@ -316,6 +511,12 @@ static void hack_thread() {
 
     LOGI("[+] A64HookFunction Player.OnUpdate @ %p -> orig=%p",
          target, reinterpret_cast<void *>(orig_Player_OnUpdate));
+
+    // Vong lap nen doc lai ffmod.cfg moi 2 giay de doi smooth/fov/enable nong trong tran
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        load_config(false);
+    }
 }
 
 class FFModModule : public zygisk::ModuleBase {
