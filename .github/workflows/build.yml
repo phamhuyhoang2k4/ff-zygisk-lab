@@ -11,11 +11,13 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Fetch official zygisk.hpp
+      - name: Fetch official zygisk.hpp & Dobby
         run: |
           git clone --depth 1 https://github.com/topjohnwu/zygisk-module-sample.git /tmp/zygisk-sample
           ZYGISK_H=$(find /tmp/zygisk-sample -name "zygisk.hpp" | head -n 1)
           cp "$ZYGISK_H" src/zygisk.hpp
+          mkdir -p third_party
+          git clone --depth 1 https://github.com/jmpews/Dobby.git third_party/Dobby
 
       - name: Configure & Build (arm64-v8a)
         run: |
@@ -25,21 +27,24 @@ jobs:
             -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_C_FLAGS="-Wno-error" \
+            -DCMAKE_CXX_FLAGS="-Wno-error"
           cmake --build build -j
 
-      - name: Package Magisk Module ZIP
+      - name: Prepare Magisk Module Folder
         run: |
           mkdir -p out/META-INF/com/google/android out/zygisk
-          curl -sSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
+          curl -fsSL https://raw.githubusercontent.com/topjohnwu/Magisk/master/scripts/module_installer.sh \
             -o out/META-INF/com/google/android/update-binary
-          echo "#MAGISK" > out/META-INF/com/google/android/updater-script
+          printf "#MAGISK\n" > out/META-INF/com/google/android/updater-script
           cp module.prop out/module.prop
           cp build/libffmod.so out/zygisk/arm64-v8a.so
-          (cd out && zip -r ../ffmod-zygisk-arm64.zip .)
+          ls -lh out out/META-INF/com/google/android out/zygisk
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v7
         with:
           name: ffmod-zygisk-arm64
-          path: ffmod-zygisk-arm64.zip
+          path: out/
