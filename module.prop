@@ -1,0 +1,6 @@
+id=ff_native_lab
+name=FF Native Lab (arm64)
+version=v0.1
+versionCode=1
+author=dev
+description=Zygisk native base module for arm64-v8a
