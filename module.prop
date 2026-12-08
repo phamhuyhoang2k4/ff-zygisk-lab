@@ -1,6 +1,6 @@
 id=ff_native_lab
 name=FF Native Lab (arm64)
-version=v0.4
-versionCode=4
+version=v0.5
+versionCode=5
 author=dev
-description=Stage 4.4a - Smooth Slerp + live external config (arm64-v8a)
+description=Stage 4.4b - Firing/Sighting trigger + Slerp + live config (arm64-v8a)
