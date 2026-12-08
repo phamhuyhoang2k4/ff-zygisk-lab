@@ -537,11 +537,7 @@ static void hack_thread() {
     fn_Transform_get_rot_Injected = reinterpret_cast<FnTransformGetRotInj>(base + g_off.tf_get_rot_injected);
 
     void *target = reinterpret_cast<void *>(base + g_off.player_on_update);
-    A64HookFunction(
-        target,
-        reinterpret_cast<void *>(hook_Player_OnUpdate),
-        reinterpret_cast<void **>(&orig_Player_OnUpdate)
-    );
+    
 
     LOGI("[+] A64HookFunction Player.OnUpdate @ %p -> orig=%p",
          target, reinterpret_cast<void *>(orig_Player_OnUpdate));
