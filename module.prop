@@ -1,6 +1,6 @@
 id=ff_native_lab
 name=FF Native Lab (arm64)
-version=v0.2
-versionCode=2
+version=v0.3
+versionCode=3
 author=dev
-description=Stage 4.2 - Dobby read-only hook test (arm64-v8a)
+description=Stage 4.3 - FOV head aim lock + safe cache (arm64-v8a)
